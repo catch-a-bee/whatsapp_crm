@@ -42,6 +42,12 @@ type ResetReason = 'token_corrupted' | 'meta_api_error' | null;
 // field before a round-trip.
 const META_ID_RE = /^\d+$/;
 
+// Strip leading/trailing whitespace and invisible zero-width/bidi marks
+// that web UIs sometimes include when copying an ID from Meta.
+function normalizeMetaId(value: string): string {
+  return value.replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g, '').trim();
+}
+
 // `meta` object the config route attaches to every failed Meta call
 // (issue #505): what a user quotes to Meta support.
 type MetaErrorMeta = {
@@ -267,15 +273,18 @@ export function WhatsAppConfig() {
   }
 
   async function handleSave() {
-    if (!phoneNumberId.trim()) {
+    const cleanPhoneNumberId = normalizeMetaId(phoneNumberId);
+    const cleanWabaId = normalizeMetaId(wabaId);
+
+    if (!cleanPhoneNumberId) {
       toast.error(t('phoneNumberIdRequired'));
       return;
     }
-    if (!META_ID_RE.test(phoneNumberId.trim())) {
+    if (!META_ID_RE.test(cleanPhoneNumberId)) {
       toast.error(t('phoneNumberIdNotNumeric'));
       return;
     }
-    if (wabaId.trim() && !META_ID_RE.test(wabaId.trim())) {
+    if (cleanWabaId && !META_ID_RE.test(cleanWabaId)) {
       toast.error(t('wabaIdNotNumeric'));
       return;
     }
@@ -292,8 +301,8 @@ export function WhatsAppConfig() {
       // and writing direct to Supabase stores the token in plaintext,
       // which then fails decryption on every subsequent health check.
       const payload: Record<string, unknown> = {
-        phone_number_id: phoneNumberId.trim(),
-        waba_id: wabaId.trim() || null,
+        phone_number_id: cleanPhoneNumberId,
+        waba_id: cleanWabaId || null,
         // Only sent when the user actually typed one. Left out otherwise
         // (undefined is dropped from the JSON body) so the server keeps the
         // stored token instead of nulling it — see resolveVerifyTokenForSave.

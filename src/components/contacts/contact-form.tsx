@@ -226,7 +226,17 @@ export function ContactForm({
         }
         return;
       }
-      const message = err instanceof Error ? err.message : t('toastError');
+      console.error('Failed to save contact:', err);
+      const message =
+        err instanceof Error
+          ? err.message
+          : typeof err === 'object' &&
+              err !== null &&
+              'message' in err &&
+              typeof (err as { message?: unknown }).message === 'string' &&
+              (err as { message: string }).message
+            ? (err as { message: string }).message
+            : t('toastError');
       toast.error(message);
     } finally {
       setSaving(false);
