@@ -15,6 +15,7 @@ import { findExistingContact, isUniqueViolation } from '@/lib/contacts/dedupe'
 import { reopenClosedConversation } from '@/lib/conversations/reopen'
 import { claimFirstInboundMessage } from '@/lib/conversations/first-inbound'
 import {
+  parseAppSecrets,
   verifyMetaWebhookSignature,
   verifyTokenMatches,
 } from '@/lib/whatsapp/webhook-signature'
@@ -165,6 +166,12 @@ export async function GET(request: Request) {
     const challenge = searchParams.get('hub.challenge')
     const verifyToken = searchParams.get('hub.verify_token')
 
+    console.info('[webhook] GET verification request', {
+      mode,
+      hasChallenge: Boolean(challenge),
+      hasVerifyToken: Boolean(verifyToken),
+    })
+
     if (mode !== 'subscribe' || !challenge || !verifyToken) {
       return NextResponse.json(
         { error: 'Missing verification parameters' },
@@ -190,15 +197,25 @@ export async function GET(request: Request) {
     // GCM if it was still in the legacy CBC format.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let matchedConfig: any = null
+    let configsWithVerifyToken = 0
+    let decryptErrors = 0
     for (const config of configs) {
       if (!config.verify_token) continue
+      configsWithVerifyToken++
       try {
         if (verifyTokenMatches(decrypt(config.verify_token), verifyToken)) {
           matchedConfig = config
           break
         }
-      } catch {
-        // Malformed / wrong-key token row — skip it and keep checking.
+      } catch (err) {
+        decryptErrors++
+        console.warn(
+          '[webhook] GET verification failed to decrypt verify_token',
+          {
+            configId: config.id,
+            error: err instanceof Error ? err.message : String(err),
+          }
+        )
       }
     }
 
@@ -219,6 +236,7 @@ export async function GET(request: Request) {
             }
           })
       }
+      console.info('[webhook] GET verification succeeded', { configId: matchedConfig.id })
       // Return challenge as plain text
       return new Response(challenge, {
         status: 200,
@@ -226,6 +244,11 @@ export async function GET(request: Request) {
       })
     }
 
+    console.warn('[webhook] GET verification rejected: token mismatch', {
+      checkedConfigs: configs.length,
+      configsWithVerifyToken,
+      decryptErrors,
+    })
     return NextResponse.json(
       { error: 'Verification token mismatch' },
       { status: 403 }
@@ -249,12 +272,20 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: 'Payload too large' }, { status: 413 })
   }
   const signature = request.headers.get('x-hub-signature-256')
+  console.info('[webhook] POST received', {
+    bytes: rawBody.length,
+    hasSignature: Boolean(signature),
+  })
 
   if (!verifyMetaWebhookSignature(rawBody, signature)) {
     // 401 (not 200) — we want Meta's delivery dashboard to show failures
     // loudly if a misconfiguration causes signatures to stop matching,
     // rather than silently eating events.
-    console.warn('[webhook] rejected request with invalid signature')
+    console.warn('[webhook] rejected request with invalid signature', {
+      hasSignature: Boolean(signature),
+      signaturePrefixOk: signature?.startsWith('sha256=') ?? false,
+      configuredSecrets: parseAppSecrets(process.env.META_APP_SECRET).length,
+    })
     return NextResponse.json({ error: 'Invalid signature' }, { status: 401 })
   }
 
@@ -318,10 +349,23 @@ function metaTimestampToIso(timestamp: string): string | null {
 }
 
 async function processWebhook(body: { entry?: WhatsAppWebhookEntry[] }) {
-  if (!body.entry) return
+  if (!body.entry) {
+    console.info('[webhook] payload has no entries; skipping')
+    return
+  }
+
+  console.info('[webhook] processing entries', { count: body.entry.length })
 
   for (const entry of body.entry) {
     for (const change of entry.changes) {
+      console.info('[webhook] change received', {
+        entryId: entry.id,
+        field: change.field,
+        phoneNumberId: change.value?.metadata?.phone_number_id ?? null,
+        messagesCount: change.value?.messages?.length ?? 0,
+        statusesCount: change.value?.statuses?.length ?? 0,
+        contactsCount: change.value?.contacts?.length ?? 0,
+      })
       // Template-lifecycle events (status / quality / components
       // updates from Meta) come in on a different change.field and
       // have a different value shape — route them through the
@@ -355,7 +399,15 @@ async function processWebhook(body: { entry?: WhatsAppWebhookEntry[] }) {
       }
 
       // Handle incoming messages
-      if (!value.messages || !value.contacts) continue
+      if (!value.messages || !value.contacts) {
+        if (value.messages?.length) {
+          console.info('[webhook] skipping messages payload without contacts', {
+            phoneNumberId: value.metadata?.phone_number_id ?? null,
+            messagesCount: value.messages.length,
+          })
+        }
+        continue
+      }
 
       const phoneNumberId = value.metadata.phone_number_id
 
@@ -395,6 +447,11 @@ async function processWebhook(body: { entry?: WhatsAppWebhookEntry[] }) {
       }
 
       const config = configRows[0]
+      console.info('[webhook] matched whatsapp_config', {
+        accountId: config.account_id,
+        phoneNumberId,
+        messagesCount: value.messages.length,
+      })
 
       const decryptedAccessToken = decrypt(config.access_token)
 
@@ -771,6 +828,13 @@ async function processMessage(
     )
     return
   }
+
+  console.info('[webhook] inbound message stored', {
+    accountId,
+    conversationId: conversation.id,
+    messageId: message.id,
+    type: message.type,
+  })
 
   const isFirstInboundMessage = await claimFirstInboundMessage(
     supabaseAdmin(),

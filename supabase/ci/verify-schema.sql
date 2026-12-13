@@ -163,6 +163,37 @@ BEGIN
     RAISE EXCEPTION 'anon can execute dashboard_overview — migration 059 grants are wrong';
   END IF;
 
+  IF NOT has_table_privilege('authenticated', 'public.member_presence', 'SELECT')
+     OR has_table_privilege('authenticated', 'public.member_presence', 'INSERT')
+     OR has_table_privilege('anon', 'public.member_presence', 'SELECT') THEN
+    RAISE EXCEPTION 'member_presence table grants are wrong — migration 061 did not apply';
+  END IF;
+  IF NOT has_function_privilege('authenticated', 'public.touch_presence(text)', 'EXECUTE')
+     OR has_function_privilege('anon', 'public.touch_presence(text)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'touch_presence execute grants are wrong — migration 061 did not apply';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM unnest(ARRAY[
+      'public.conversations',
+      'public.broadcast_recipients',
+      'public.flow_runs',
+      'public.automation_pending_executions',
+      'public.automations',
+      'public.ai_configs',
+      'public.messages',
+      'public.contacts'
+    ]::regclass[]) AS t(tbl)
+    WHERE NOT has_table_privilege('service_role', t.tbl, 'SELECT, INSERT, UPDATE, DELETE')
+  ) THEN
+    RAISE EXCEPTION 'service_role lacks table privileges in public — migration 062 did not apply';
+  END IF;
+  IF has_table_privilege('authenticated', 'public.pending_message_statuses', 'SELECT')
+     OR has_table_privilege('anon', 'public.pending_message_statuses', 'SELECT') THEN
+    RAISE EXCEPTION 'pending_message_statuses should not be readable by anon/authenticated — migration 054/062 check failed';
+  END IF;
+
   RAISE NOTICE 'schema verification passed';
 END
 $$;

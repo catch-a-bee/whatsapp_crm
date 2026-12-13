@@ -348,18 +348,27 @@ export function MessageThread({
     [conversationId],
   );
 
+  // Track which conversation has already completed its initial load so
+  // background `resyncToken` refreshes update messages silently without
+  // flashing the loading spinner over an open thread.
+  const loadedConvIdRef = useRef<string | null>(null);
+
   // Fetch messages whenever the selected conversation changes. Kept
   // separate from the unread-reset effect so that incoming messages
   // arriving while the thread is open don't trigger a full refetch —
   // they only flip hasUnread, which only the reset effect listens to.
   useEffect(() => {
-    if (!conversationId) return;
+    if (!conversationId) {
+      loadedConvIdRef.current = null;
+      return;
+    }
 
     const supabase = createClient();
     let cancelled = false;
+    const isInitialLoad = loadedConvIdRef.current !== conversationId;
 
     (async () => {
-      setLoading(true);
+      if (isInitialLoad) setLoading(true);
 
       const { data, error } = await supabase
         .from("messages")
@@ -374,6 +383,7 @@ export function MessageThread({
       if (error) {
         console.error("Failed to fetch messages:", error);
       } else {
+        loadedConvIdRef.current = conversationId;
         const newestPage = ((data ?? []) as Message[]).slice().reverse();
         setOlderPages({
           conversationId,

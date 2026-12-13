@@ -152,6 +152,15 @@ export async function GET() {
     (checks.waba_subscribed_to_app ?? false) &&
     checks.locally_marked_registered
 
+  console.info('[whatsapp/verify-registration]', {
+    accountId,
+    phoneNumberId: config.phone_number_id,
+    wabaId: config.waba_id ?? null,
+    live,
+    checks,
+    errors,
+  })
+
   return NextResponse.json({
     live,
     checks,

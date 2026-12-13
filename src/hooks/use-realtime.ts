@@ -43,39 +43,67 @@ export function useRealtime({
     if (!enabled) return;
 
     const supabase = createClient();
+    let cancelled = false;
+    let channel: RealtimeChannel | null = null;
 
-    const channel = supabase
-      .channel(channelName)
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "messages" },
-        (payload) => {
-          onMessageRef.current?.({
-            eventType: payload.eventType as RealtimeEvent<Message>["eventType"],
-            new: payload.new as Message,
-            old: payload.old as Partial<Message>,
-          });
-        }
-      )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "conversations" },
-        (payload) => {
-          onConversationRef.current?.({
-            eventType: payload.eventType as RealtimeEvent<Conversation>["eventType"],
-            new: payload.new as Conversation,
-            old: payload.old as Partial<Conversation>,
-          });
-        }
-      )
-      .subscribe((status) => {
-        setIsConnected(status === "SUBSCRIBED");
-      });
+    (async () => {
+      // Ensure the Realtime socket carries the current user's JWT before
+      // joining postgres_changes; without it, an early subscribe on mount
+      // can join as `anon` and have RLS drop all events.
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      if (cancelled) return;
+      if (session?.access_token) {
+        await supabase.realtime.setAuth(session.access_token);
+      }
+      if (cancelled) return;
 
-    channelRef.current = channel;
+      const ch = supabase
+        .channel(channelName)
+        .on(
+          "postgres_changes",
+          { event: "*", schema: "public", table: "messages" },
+          (payload) => {
+            onMessageRef.current?.({
+              eventType: payload.eventType as RealtimeEvent<Message>["eventType"],
+              new: payload.new as Message,
+              old: payload.old as Partial<Message>,
+            });
+          }
+        )
+        .on(
+          "postgres_changes",
+          { event: "*", schema: "public", table: "conversations" },
+          (payload) => {
+            onConversationRef.current?.({
+              eventType: payload.eventType as RealtimeEvent<Conversation>["eventType"],
+              new: payload.new as Conversation,
+              old: payload.old as Partial<Conversation>,
+            });
+          }
+        )
+        .subscribe((status, err) => {
+          if (cancelled) return;
+          setIsConnected(status === "SUBSCRIBED");
+          if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+            console.warn("[useRealtime] subscription issue:", {
+              channelName,
+              status,
+              error: err?.message ?? null,
+            });
+          }
+        });
+
+      channel = ch;
+      channelRef.current = ch;
+    })();
 
     return () => {
-      supabase.removeChannel(channel);
+      cancelled = true;
+      if (channel) {
+        supabase.removeChannel(channel);
+      }
       channelRef.current = null;
       setIsConnected(false);
     };

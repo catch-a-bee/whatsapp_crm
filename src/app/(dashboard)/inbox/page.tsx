@@ -9,6 +9,7 @@ import {
   normalizeConversation,
 } from "@/lib/inbox/conversations";
 import type { Conversation, Message, Contact, ConversationStatus } from "@/types";
+import { useAuth } from "@/hooks/use-auth";
 import { useRealtime } from "@/hooks/use-realtime";
 import { ConversationList } from "@/components/inbox/conversation-list";
 import { parseInboxFilter } from "@/lib/inbox/inbox-filters";
@@ -33,6 +34,24 @@ const CONTACT_PANEL_STORAGE_KEY = "wacrm:inbox:contact-panel-open";
 // the wrapper's breakpoint so the two can't quietly drift apart.
 const CONTACT_PANEL_MEDIA_QUERY = "(min-width: 64rem)";
 
+// Background fallback resync interval (ms) while the inbox tab is
+// visible. Keeps the conversation list and active thread in sync even
+// if Supabase Realtime misses an event or the socket isn't connected.
+const RESYNC_INTERVAL_CONNECTED_MS = 6_000;
+const RESYNC_INTERVAL_DISCONNECTED_MS = 3_000;
+
+function conversationTimestampMs(c: Conversation): number {
+  const raw = c.last_message_at || c.updated_at || c.created_at;
+  const ms = raw ? new Date(raw).getTime() : 0;
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function sortConversationsByRecent(list: Conversation[]): Conversation[] {
+  return [...list].sort(
+    (a, b) => conversationTimestampMs(b) - conversationTimestampMs(a),
+  );
+}
+
 // `useSearchParams` (the `?c=<id>` deep link below) requires a Suspense
 // boundary or the production build bails to CSR and errors out. Thin
 // wrapper supplies it; the inner component holds all the inbox state.
@@ -48,6 +67,7 @@ function InboxPageInner() {
   const t = useTranslations("Inbox.page");
   const router = useRouter();
   const searchParams = useSearchParams();
+  const { accountId } = useAuth();
   /**
    * `?c=<id>` deep-link support. Used when landing here from the
    * dashboard's recent-conversations list so the right thread opens
@@ -143,11 +163,39 @@ function InboxPageInner() {
    * realtime channel). The ref is kept in sync via the effect below.
    */
   const knownConvIdsRef = useRef<Set<string>>(new Set());
+  const conversationsRef = useRef<Conversation[]>([]);
+  const activeConversationRef = useRef<Conversation | null>(null);
+  const hasLoadedConversationsRef = useRef(false);
+  const lastSeenAtByConvRef = useRef<Map<string, number>>(new Map());
   useEffect(() => {
     const next = new Set<string>();
     for (const c of conversations) next.add(c.id);
     knownConvIdsRef.current = next;
+    conversationsRef.current = conversations;
   }, [conversations]);
+  useEffect(() => {
+    activeConversationRef.current = activeConversation;
+  }, [activeConversation]);
+
+  const openConversationOnScreen = useCallback(
+    (conv: Conversation) => {
+      if (activeConversationRef.current?.id === conv.id) return;
+      activeConversationRef.current = conv;
+      setActiveConversation(conv);
+      setActiveContact(conv.contact ?? null);
+      setMessages([]);
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === conv.id && c.unread_count > 0
+            ? { ...c, unread_count: 0 }
+            : c,
+        ),
+      );
+      autoSelectedForDeepLinkRef.current = conv.id;
+      router.replace(`/inbox?c=${conv.id}`, { scroll: false });
+    },
+    [router],
+  );
 
   // Pull the conversation row with its `contact` joined and merge it
   // into state. Needed because Supabase Realtime payloads only carry the
@@ -157,49 +205,62 @@ function InboxPageInner() {
   // conversations stuck on "No messages yet" until the user reloaded.
   // Also self-heals if a realtime event was missed: callers can invoke
   // this whenever they reference a conversation id they don't recognise.
-  const hydrateConversation = useCallback(async (convId: string) => {
-    if (hydratingConvIdsRef.current.has(convId)) return;
-    hydratingConvIdsRef.current.add(convId);
-    try {
-      const supabase = createClient();
-      const { data, error } = await supabase
-        .from("conversations")
-        .select(CONVERSATION_SELECT)
-        .eq("id", convId)
-        .maybeSingle();
-      if (error) {
-        // Supabase errors have non-enumerable properties — log fields
-        // explicitly so the console message isn't just `{}`.
-        console.error("Failed to hydrate conversation:", {
-          message: error.message,
-          details: error.details,
-          hint: error.hint,
-          code: error.code,
-        });
-        return;
-      }
-      if (!data) return;
-      const fetched = normalizeConversation(data);
-      setConversations((prev) => {
-        const existing = prev.find((c) => c.id === fetched.id);
-        if (existing) {
-          // Already in state — keep its fields (a realtime UPDATE may
-          // have landed while the fetch was in flight and patched
-          // last_message_text / unread_count to fresher values than
-          // the row we just read). Only backfill `contact`, which the
-          // realtime payloads never carry.
-          return prev.map((c) =>
-            c.id === fetched.id
-              ? { ...c, contact: c.contact ?? fetched.contact }
-              : c,
-          );
+  const hydrateConversation = useCallback(
+    async (convId: string, options?: { autoSelectIfNone?: boolean }) => {
+      if (hydratingConvIdsRef.current.has(convId)) return;
+      hydratingConvIdsRef.current.add(convId);
+      try {
+        const supabase = createClient();
+        const { data, error } = await supabase
+          .from("conversations")
+          .select(CONVERSATION_SELECT)
+          .eq("id", convId)
+          .maybeSingle();
+        if (error) {
+          // Supabase errors have non-enumerable properties — log fields
+          // explicitly so the console message isn't just `{}`.
+          console.error("Failed to hydrate conversation:", {
+            message: error.message,
+            details: error.details,
+            hint: error.hint,
+            code: error.code,
+          });
+          return;
         }
-        return [fetched, ...prev];
-      });
-    } finally {
-      hydratingConvIdsRef.current.delete(convId);
-    }
-  }, []);
+        if (!data) return;
+        const fetched = normalizeConversation(data);
+        setConversations((prev) => {
+          const existing = prev.find((c) => c.id === fetched.id);
+          if (existing) {
+            // Already in state — keep its fields (a realtime UPDATE may
+            // have landed while the fetch was in flight and patched
+            // last_message_text / unread_count to fresher values than
+            // the row we just read). Only backfill `contact`, which the
+            // realtime payloads never carry.
+            return sortConversationsByRecent(
+              prev.map((c) =>
+                c.id === fetched.id
+                  ? { ...c, contact: c.contact ?? fetched.contact }
+                  : c,
+              ),
+            );
+          }
+          return sortConversationsByRecent([fetched, ...prev]);
+        });
+        if (options?.autoSelectIfNone && !activeConversationRef.current) {
+          openConversationOnScreen(fetched);
+        } else if (
+          activeConversationRef.current?.id === fetched.id &&
+          fetched.contact
+        ) {
+          setActiveContact((prev) => prev ?? fetched.contact ?? null);
+        }
+      } finally {
+        hydratingConvIdsRef.current.delete(convId);
+      }
+    },
+    [openConversationOnScreen],
+  );
 
   // Check WhatsApp connection status on mount
   useEffect(() => {
@@ -245,44 +306,50 @@ function InboxPageInner() {
   const handleMessageEvent = useCallback(
     (event: { eventType: string; new: Message; old: Partial<Message> }) => {
       const newMsg = event.new;
+      const currentActive = activeConversationRef.current;
 
       if (event.eventType === "INSERT") {
         // Add to messages if it belongs to active conversation
-        if (
-          activeConversation &&
-          newMsg.conversation_id === activeConversation.id
-        ) {
+        if (currentActive && newMsg.conversation_id === currentActive.id) {
           setMessages((prev) => applyRealtimeInsert(prev, newMsg));
         }
 
-        // Update conversation list preview. We need to know *synchronously*
-        // whether the conv is already in state to decide between patching
-        // the preview and triggering a hydrate — see the comment on
-        // knownConvIdsRef for why a closure flag inside the updater would
-        // always read false here.
+        // Update conversation list preview and bubble the thread to the top.
         if (knownConvIdsRef.current.has(newMsg.conversation_id)) {
+          let updatedConv: Conversation | null = null;
           setConversations((prev) =>
-            prev.map((c) =>
-              c.id === newMsg.conversation_id
-                ? {
-                    ...c,
-                    last_message_text: newMsg.content_text ?? "",
-                    last_message_at: newMsg.created_at,
-                    unread_count:
-                      activeConversation?.id === newMsg.conversation_id
-                        ? 0
-                        : c.unread_count + 1,
-                  }
-                : c,
+            sortConversationsByRecent(
+              prev.map((c) => {
+                if (c.id !== newMsg.conversation_id) return c;
+                updatedConv = {
+                  ...c,
+                  last_message_text: newMsg.content_text ?? "",
+                  last_message_at: newMsg.created_at,
+                  unread_count:
+                    currentActive?.id === newMsg.conversation_id
+                      ? 0
+                      : c.unread_count + 1,
+                };
+                return updatedConv;
+              }),
             ),
           );
+          if (!currentActive && newMsg.sender_type === "customer") {
+            const target =
+              updatedConv ??
+              conversationsRef.current.find(
+                (c) => c.id === newMsg.conversation_id,
+              );
+            if (target) openConversationOnScreen(target);
+          }
         } else {
           // First time we're seeing this conv: the conv-INSERT event
           // hasn't landed yet, or was missed. Hydrate from the DB so
-          // the row surfaces with its `contact` joined; the conv-UPDATE
-          // event the webhook emits right after the message INSERT will
-          // converge state when it arrives.
-          hydrateConversation(newMsg.conversation_id);
+          // the row surfaces with its `contact` joined.
+          void hydrateConversation(newMsg.conversation_id, {
+            autoSelectIfNone:
+              !currentActive && newMsg.sender_type === "customer",
+          });
         }
       }
 
@@ -293,7 +360,7 @@ function InboxPageInner() {
         );
       }
     },
-    [activeConversation, hydrateConversation]
+    [hydrateConversation, openConversationOnScreen]
   );
 
   // Handle realtime conversation events
@@ -304,70 +371,79 @@ function InboxPageInner() {
       old: Partial<Conversation>;
     }) => {
       const conv = event.new;
+      const currentActive = activeConversationRef.current;
 
       if (event.eventType === "INSERT") {
         // Prepend immediately for snappy UX so the new conv shows in the
         // list right away, then hydrate to fill in the `contact` join
-        // (realtime payloads never include joins). Skip both if we
-        // already have the row — that shouldn't happen normally, but
-        // out-of-order delivery would have us prepending a duplicate.
+        // (realtime payloads never include joins).
         if (!knownConvIdsRef.current.has(conv.id)) {
           setConversations((prev) => {
             if (prev.some((c) => c.id === conv.id)) return prev;
-            return [conv, ...prev];
+            return sortConversationsByRecent([conv, ...prev]);
           });
-          hydrateConversation(conv.id);
+          void hydrateConversation(conv.id, {
+            autoSelectIfNone: !currentActive,
+          });
         }
       }
 
       if (event.eventType === "UPDATE") {
         if (knownConvIdsRef.current.has(conv.id)) {
-          // If this UPDATE is for the conv the user is currently viewing,
-          // suppress the incoming unread_count — the user is reading it
-          // RIGHT NOW, so any positive value would just flicker the badge
-          // back on for the ~100ms it takes for the reset effect's server
-          // UPDATE to round-trip. Non-active convs take the value as-is.
-          const isActive = activeConversation?.id === conv.id;
+          const isActive = currentActive?.id === conv.id;
           setConversations((prev) =>
-            prev.map((c) =>
-              c.id === conv.id
-                ? {
-                    ...c,
-                    ...conv,
-                    unread_count: isActive ? 0 : conv.unread_count,
-                  }
-                : c,
+            sortConversationsByRecent(
+              prev.map((c) =>
+                c.id === conv.id
+                  ? {
+                      ...c,
+                      ...conv,
+                      unread_count: isActive ? 0 : conv.unread_count,
+                    }
+                  : c,
+              ),
             ),
           );
         } else {
-          // UPDATE arrived before the INSERT (or after a missed INSERT)
-          // — fetch the row so it surfaces with its contact joined. The
-          // patch contained in `conv` will already be reflected in what
-          // the hydrate fetch returns.
-          hydrateConversation(conv.id);
+          void hydrateConversation(conv.id, {
+            autoSelectIfNone: !currentActive,
+          });
         }
 
         // Update active conversation if it changed
-        if (activeConversation && conv.id === activeConversation.id) {
+        if (currentActive && conv.id === currentActive.id) {
           setActiveConversation((prev) =>
             prev ? { ...prev, ...conv } : prev
           );
         }
       }
     },
-    [activeConversation, hydrateConversation]
+    [hydrateConversation]
   );
 
-  // Subscribe to realtime. The `isConnected` flag below feeds the
-  // reconnect resync: realtime is best-effort and events sent while the
-  // WS was disconnected (laptop sleep, network blip, background-tab
-  // throttle) are simply lost. We need a way to catch up.
+  // Subscribe to realtime once the user's account session is established.
   const { isConnected } = useRealtime({
-    channelName: "inbox-realtime",
+    channelName: accountId ? `inbox-realtime:${accountId}` : "inbox-realtime",
     onMessageEvent: handleMessageEvent,
     onConversationEvent: handleConversationEvent,
-    enabled: true,
+    enabled: !!accountId,
   });
+
+  // Periodic background resync while the inbox tab is visible so new
+  // inbound messages always surface on screen even if Realtime is delayed
+  // or not emitting events.
+  useEffect(() => {
+    if (!accountId) return;
+    const intervalMs = isConnected
+      ? RESYNC_INTERVAL_CONNECTED_MS
+      : RESYNC_INTERVAL_DISCONNECTED_MS;
+    const id = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        setResyncToken((n) => n + 1);
+      }
+    }, intervalMs);
+    return () => window.clearInterval(id);
+  }, [accountId, isConnected]);
 
   /**
    * Bump `resyncToken` whenever the realtime channel transitions from
@@ -423,90 +499,86 @@ function InboxPageInner() {
 
   const handleConversationsLoaded = useCallback(
     (loaded: Conversation[]) => {
-      setConversations(loaded);
+      const sorted = sortConversationsByRecent(loaded);
+      const currentActive = activeConversationRef.current;
+
+      setConversations(
+        currentActive
+          ? sorted.map((c) =>
+              c.id === currentActive.id ? { ...c, unread_count: 0 } : c,
+            )
+          : sorted,
+      );
+
+      if (currentActive) {
+        const updatedActive = sorted.find((c) => c.id === currentActive.id);
+        if (updatedActive) {
+          setActiveConversation((prev) =>
+            prev && prev.id === updatedActive.id ? updatedActive : prev,
+          );
+          if (updatedActive.contact) {
+            setActiveContact(updatedActive.contact);
+          }
+        }
+      }
+
       // Resolve a pending deep-link here rather than in an effect — this
       // is an event handler, so the setState calls below are allowed by
       // react-hooks/set-state-in-effect. Runs once per ?c=<id> URL value
       // via the ref, so realtime refreshes of the list can't snap the
       // user back to the deep-linked thread after they've navigated.
+      let autoOpenedDeepLink = false;
       if (
         deepLinkConvId &&
         autoSelectedForDeepLinkRef.current !== deepLinkConvId &&
-        loaded.length > 0
+        sorted.length > 0
       ) {
         autoSelectedForDeepLinkRef.current = deepLinkConvId;
-        // If the deep-linked conversation is already the active one
-        // (e.g. because the user clicked it in the list and we
-        // router.replace()'d the URL, which made the ConversationList
-        // refetch and land us back here), do NOT re-apply it. Doing so
-        // would setMessages([]) on a thread whose messages have
-        // already been loaded by MessageThread — and because
-        // conversationId didn't change, MessageThread wouldn't
-        // refetch. The thread would read "No messages yet" until a
-        // full page reload rehydrated state from scratch.
-        if (activeConversation?.id === deepLinkConvId) return;
-        const match = loaded.find((c) => c.id === deepLinkConvId);
-        if (match) {
-          setActiveConversation(match);
-          setActiveContact(match.contact ?? null);
-          setMessages([]);
-          // Mirror the optimistic unread reset that handleSelectConversation
-          // does — the user just deep-linked into this conv, treat that the
-          // same as a click. Leaves activeConversation.unread_count alone so
-          // the MessageThread reset effect still fires the server UPDATE.
-          if (match.unread_count > 0) {
-            setConversations((prev) =>
-              prev.map((c) =>
-                c.id === match.id ? { ...c, unread_count: 0 } : c,
-              ),
-            );
+        if (currentActive?.id === deepLinkConvId) {
+          autoOpenedDeepLink = true;
+        } else {
+          const match = sorted.find((c) => c.id === deepLinkConvId);
+          if (match) {
+            autoOpenedDeepLink = true;
+            openConversationOnScreen(match);
           }
         }
       }
+
+      // On subsequent resyncs, if no chat is currently open on screen
+      // and a new conversation or newer message arrived, open it so the
+      // incoming chat is immediately visible.
+      if (
+        hasLoadedConversationsRef.current &&
+        !autoOpenedDeepLink &&
+        !activeConversationRef.current &&
+        sorted.length > 0
+      ) {
+        const freshlyActive = sorted.find((c) => {
+          const prevTs = lastSeenAtByConvRef.current.get(c.id);
+          const nextTs = conversationTimestampMs(c);
+          return prevTs === undefined || nextTs > prevTs;
+        });
+        if (freshlyActive) {
+          openConversationOnScreen(freshlyActive);
+        }
+      }
+
+      hasLoadedConversationsRef.current = true;
+      const nextSeen = new Map<string, number>();
+      for (const c of sorted) {
+        nextSeen.set(c.id, conversationTimestampMs(c));
+      }
+      lastSeenAtByConvRef.current = nextSeen;
     },
-    [deepLinkConvId, activeConversation?.id]
+    [deepLinkConvId, openConversationOnScreen]
   );
 
   const handleSelectConversation = useCallback(
     (conv: Conversation) => {
-      // Re-clicking the already-active conversation would clear the
-      // messages array, but the fetch effect in MessageThread only re-runs
-      // when conversationId changes — so messages would stay empty until
-      // the user navigated away and back. Bail out early instead.
-      if (activeConversation?.id === conv.id) return;
-      setActiveConversation(conv);
-      setActiveContact(conv.contact ?? null);
-      setMessages([]);
-      // Optimistically clear the unread badge for this conv. The
-      // server-side reset is fired by the unread-reset effect inside
-      // MessageThread (which reads activeConversation.unread_count, not
-      // the list copy — so we deliberately leave that intact below to
-      // keep the effect firing), and the realtime UPDATE that comes
-      // back will sync to 0 again as a no-op. Zeroing the list copy
-      // here means the user sees the badge disappear the instant they
-      // click instead of waiting for the round-trip — and it persists
-      // even if the realtime UPDATE is dropped.
-      setConversations((prev) =>
-        prev.map((c) =>
-          c.id === conv.id && c.unread_count > 0
-            ? { ...c, unread_count: 0 }
-            : c,
-        ),
-      );
-      // Record the selection on the deep-link ref BEFORE we change the
-      // URL. The router.replace below flips `deepLinkConvId`, which can
-      // in turn cause ConversationList to refetch and eventually call
-      // handleConversationsLoaded again. Without this line, the ref
-      // still points at the previous value, the auto-select block
-      // sees `ref !== deepLinkConvId`, fires a second time, and
-      // clobbers the messages MessageThread just fetched.
-      autoSelectedForDeepLinkRef.current = conv.id;
-      // Reflect the selection in the URL so a refresh lands the user
-      // back in the same thread, and so copy-paste links work. Use
-      // replace() to avoid polluting browser history with every click.
-      router.replace(`/inbox?c=${conv.id}`, { scroll: false });
+      openConversationOnScreen(conv);
     },
-    [activeConversation?.id, router]
+    [openConversationOnScreen]
   );
 
   // Mobile "back" — deselect the conversation so the list pane comes
